@@ -136,6 +136,7 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
                                     const __nv_bfloat16* idx_k_cache, float* scores,
                                     int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st);
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
+bool launch_topk_det_fast_mb(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
