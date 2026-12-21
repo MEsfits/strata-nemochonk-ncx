@@ -797,8 +797,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
-        const int pp_plan_n = (serve_super_ok && e.peer && e.peer_pool && prefix_cache) ? std::min(pp_main_end - o, 4096) : (pp_main_end - o);
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_plan_n, tmax, serve_super_ok);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode)
+        const int serve_super_cap = (serve_super_ok && e.peer && e.peer_pool && prefix_cache) ? 4096 : 0;
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, serve_super_ok, serve_super_cap);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode)
         while (o < n) {
             const int to4k = 4096 - (o % 4096);
             int super_step = 0;
