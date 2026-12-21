@@ -444,6 +444,7 @@ struct Engine {
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
     bool pool_elastic = false;
+    bool kv_stream = false;  // NCX_KV_STREAM=1: K/V rows in pinned host RAM (device alias pointer) instead of VRAM; ikc stays in VRAM
     NcKvType kv_type = parse_kv_type();
     size_t kv_logged = 0;
     cudaStream_t st = nullptr;
@@ -816,6 +817,17 @@ struct Engine {
     }
     bf16* kv_alloc(size_t n, int per_token_elems, size_t* acct) {
         return reinterpret_cast<bf16*>(kv_alloc_bytes(n * sizeof(bf16), (size_t)per_token_elems * sizeof(bf16), acct));
+    }
+    // NCX_KV_STREAM=1: pinned host memory the GPU maps (cudaHostAllocMapped + device alias pointer). The KV kernels read
+    // and write it exactly like device memory, so nothing else changes; the buffer lives for the process lifetime.
+    uint8_t* kv_host_alloc(size_t bytes) {
+        void* hp = nullptr;
+        cudaError_t e = cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+        if (e != cudaSuccess) { std::fprintf(stderr, "cudaHostAlloc %.2f GiB failed: %s\n", bytes / 1073741824.0, cudaGetErrorString(e)); std::exit(2); }
+        void* dp = nullptr;
+        e = cudaHostGetDevicePointer(&dp, hp, 0);
+        if (e != cudaSuccess) { std::fprintf(stderr, "cudaHostGetDevicePointer failed: %s\n", cudaGetErrorString(e)); std::exit(2); }
+        return reinterpret_cast<uint8_t*>(dp);
     }
     void kv_ensure(int upto) {
 #if defined(STRATA_USE_HIP)
@@ -1288,14 +1300,16 @@ struct Engine {
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
         const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2);
+        const double kv_idx_bytes = ndsa * (double)max_ctx * (double)((size_t)IDX_HD * 2);
 #if defined(STRATA_USE_HIP)
-        const bool elastic_plan = elastic_kv;
+        const bool elastic_plan = elastic_kv && !kv_stream;
 #else
-        const bool elastic_plan = kv_elastic || want_elastic_kv_budget(budget, max_ctx);
+        const bool elastic_plan = !kv_stream && (kv_elastic || want_elastic_kv_budget(budget, max_ctx));
 #endif
         p.elastic_kv = elastic_plan;
         p.kv_max = kv_full_bytes / GIB;
-        if (!elastic_plan) state += kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
+        if (kv_stream) state += kv_idx_bytes;  // NCX_KV_STREAM: kc/vc live in pinned host RAM, only the indexer key is VRAM state
+        else if (!elastic_plan) state += kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -1447,6 +1461,7 @@ struct Engine {
 bool Engine::load(const std::string& path, int ctx, int tmax) {
     max_ctx = ctx;
     Tmax = tmax;
+    kv_stream = std::getenv("NCX_KV_STREAM") != nullptr && std::atoi(std::getenv("NCX_KV_STREAM")) != 0;  // K/V in pinned host RAM (reversible experiment; off by default)
     double t0 = now_s();
     std::string err;
     CK(cudaSetDevice(0));
@@ -1455,7 +1470,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         size_t fb_init = 0, tb_init = 0;
         ncx_mem_info(&fb_init, &tb_init);
         const double eff_budget_gib = vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_init / 1073741824.0) : tb_init / 1073741824.0;
-        if (want_elastic_kv_budget(eff_budget_gib, ctx)) {
+        if (kv_stream) {
+            std::fprintf(stderr, "[ncx] KV streaming ON: K/V rows in pinned host RAM (device alias), indexer key stays in VRAM (kv=%s)\n", nc_kv_type_name(kv_type));
+        } else if (want_elastic_kv_budget(eff_budget_gib, ctx)) {
             kv_elastic = kv_arena.init(0, (size_t)ctx);
             std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB, ctx=%d, kv=%s)\n",
                          kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
@@ -1641,7 +1658,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
                 const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-                if (kv_elastic) {
+                if (kv_stream) {
+                    d.kc = kv_host_alloc((size_t)max_ctx * kv_rb);
+                    d.vc = kv_host_alloc((size_t)max_ctx * kv_rb);
+                    d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                } else if (kv_elastic) {
                     d.kc = kv_arena.add(kv_rb);
                     d.vc = kv_arena.add(kv_rb);
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
@@ -1811,7 +1832,9 @@ void Engine::alloc_row_scratch(size_t T) {
     static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     static const bool no_grp_env = std::getenv("NCX_NO_GROUPED") != nullptr && std::atoi(std::getenv("NCX_NO_GROUPED")) != 0;
     const bool skip_gdp_split = pp_aliasing && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
-    const bool skip_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16);
+    const bool skip_split = pp_aliasing && mqa_wr_env && (T > 8) &&
+                            (kv_type == NcKvType::BF16 ||
+                             (kv_type == NcKvType::Q8_0 && ATT_HEADS == 16 && nc_device_sm_version(0) >= 80));  // q8 whole-row kernel (sm_80+)
     const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
     const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
@@ -3970,7 +3993,15 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
-    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    bool did_whole_row = false;
+    if (mqa_wr && T > 8) {
+        const int sm_ver = nc_device_sm_version(0);
+        if (kv_type == NcKvType::BF16)
+            did_whole_row = ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, sm_ver, st);
+        else if (kv_type == NcKvType::Q8_0)
+            did_whole_row = ncx::launch_mqa_prefill_whole_row_q8(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, sm_ver, st);
+    }
+    if (!did_whole_row) {
         nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                          kv_type, nc_device_sm_version(0) >= 80);
     }

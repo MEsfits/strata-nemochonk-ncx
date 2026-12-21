@@ -591,6 +591,200 @@ __global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4(
     (void)q; (void)k; (void)v; (void)idx; (void)top; (void)o; (void)pos; (void)H; (void)T;
 #endif
 }
+
+// Q8_0 KV variant of the whole-row prefill kernel: same 4-warp D-split TC structure, but the KV rows are q8_0 (per
+// 32-dim block: fp16 scale + 32 int8 = 34 B, so a 256-dim row is 272 B = 17 x 16 B). Each 16-row tile is staged raw
+// into sm_q with cp.async, then dequantized to bf16 in sm_k/sm_v (thread tid owns row tid>>3, block tid&7) and the
+// unchanged bf16 mma sequence runs. Without this the q8 KV falls through to the generic split-KV decode kernel
+// (nc_mqa_attention) for prefill — measured -8..-12% prefill vs bf16 KV.
+__device__ __forceinline__ float mqa_f16_bits_to_f32(unsigned short h) {
+    const unsigned int sign = (unsigned int)(h & 0x8000u) << 16;
+    const unsigned int exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
+    if (exp == 0) {
+        if (man == 0) return __uint_as_float(sign);
+        const float f = (float)man * 5.9604644775390625e-8f;  // subnormal half
+        return sign ? -f : f;
+    }
+    if (exp == 31) return __uint_as_float(sign | 0x7F800000u | (man << 13));
+    return __uint_as_float(sign | ((exp + 112u) << 23) | (man << 13));
+}
+
+template <bool Sparse>
+__global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4_q8(
+    const __nv_bfloat16* __restrict__ q,
+    const uint8_t* __restrict__ k,
+    const uint8_t* __restrict__ v,
+    const int32_t* __restrict__ idx,
+    int top, __nv_bfloat16* __restrict__ o,
+    int pos, int H, int T) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int STRIDE = 264;
+    constexpr int QROW = 272;  // 8 blocks x 34 B
+    __shared__ __align__(16) __nv_bfloat16 sm_k[16][STRIDE];
+    __shared__ __align__(16) __nv_bfloat16 sm_v[16][STRIDE];
+    __shared__ __align__(16) uint8_t sm_q[16][QROW];
+    __shared__ float sm_qk[4][16][16];
+
+    const int tok = blockIdx.x;
+    if (tok >= T) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int r = lane >> 2;
+    const int c = lane & 3;
+    const int d_base = wid * 64;
+    const int q_base = tok * H;
+    const int kv_len = Sparse ? top : (pos + tok + 1);
+    const int32_t* sp_row = Sparse ? (idx + (size_t)tok * top) : nullptr;
+
+    uint32_t qreg[4][4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int d0 = d_base + ks * 16;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            qreg[ks][j] = *reinterpret_cast<const uint32_t*>(
+                q + (size_t)(q_base + r + (j & 1) * 8) * 256 + d0 + 2 * c + (j >> 1) * 8);
+        }
+    }
+
+    // stage 16 q8 rows (17 x 16 B chunks each) into sm_q; rows out of range / with sp_row < 0 are zero-filled
+    auto stage_q8 = [&](int offset, const uint8_t* src_base) {
+        #pragma unroll
+        for (int it = 0; it < 3; ++it) {
+            const int j = tid + it * 128;
+            if (j < 16 * 17) {
+                const int row = j / 17;
+                const int col16 = (j % 17) * 16;
+                const int i = offset + row;
+                const int p = (i < kv_len) ? (Sparse ? sp_row[i] : i) : -1;
+                const uint32_t addr = (uint32_t)__cvta_generic_to_shared(&sm_q[row][col16]);
+                const uint8_t* src = src_base + (size_t)max(p, 0) * QROW + col16;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(addr), "l"(src), "r"(p < 0 ? 0 : 16));
+            }
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+
+    // one 32-dim block per thread: scale (f16) x int8 -> 32 bf16 in dst[row][blk*32 .. +31]
+    auto dequant_q8 = [&](__nv_bfloat16 (&dst)[16][STRIDE]) {
+        const int row = tid >> 3;
+        const int blk = tid & 7;
+        const uint8_t* raw = &sm_q[row][blk * 34];
+        const float d = mqa_f16_bits_to_f32(*reinterpret_cast<const unsigned short*>(raw));
+        const int8_t* qs = reinterpret_cast<const int8_t*>(raw + 2);
+        uint32_t pk[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) pk[i] = mqa_pack_bf16(d * (float)qs[2 * i], d * (float)qs[2 * i + 1]);
+        uint4* out4 = reinterpret_cast<uint4*>(&dst[row][blk * 32]);
+        out4[0] = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+        out4[1] = make_uint4(pk[4], pk[5], pk[6], pk[7]);
+        out4[2] = make_uint4(pk[8], pk[9], pk[10], pk[11]);
+        out4[3] = make_uint4(pk[12], pk[13], pk[14], pk[15]);
+    };
+
+    float acc[8][4] = {};
+    float m[2] = {-3.402823466e+38f, -3.402823466e+38f};
+    float s[2] = {0.0f, 0.0f};
+
+    for (int tile = 0; tile < kv_len; tile += 16) {
+        stage_q8(tile, k);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        dequant_q8(sm_k);
+        __syncthreads();
+
+        float zp[2][4] = {};
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int d0 = d_base + ks * 16;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t* kp = reinterpret_cast<const uint32_t*>(&sm_k[r + j * 8][d0 + 2 * c]);
+                mqa_mma_bf16(zp[j], qreg[ks], kp[0], kp[4]);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            sm_qk[wid][r + 0][j * 8 + 2 * c + 0] = zp[j][0];
+            sm_qk[wid][r + 0][j * 8 + 2 * c + 1] = zp[j][1];
+            sm_qk[wid][r + 8][j * 8 + 2 * c + 0] = zp[j][2];
+            sm_qk[wid][r + 8][j * 8 + 2 * c + 1] = zp[j][3];
+        }
+        __syncthreads();
+
+        stage_q8(tile, v);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        dequant_q8(sm_v);
+        __syncthreads();
+
+        uint32_t hi[4], lo[4];
+        float scale[2];
+        #pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int qh = r + u * 8;
+            float zv[4];
+            float mx = m[u];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = (j >> 1) * 8 + 2 * c + (j & 1);
+                const int p = tile + col;
+                const bool ok = Sparse ? (p < top && sp_row[p] >= 0) : (p < kv_len);
+                float val = sm_qk[0][qh][col] + sm_qk[1][qh][col] + sm_qk[2][qh][col] + sm_qk[3][qh][col];
+                val = ok ? (val * 0.0625f) : -3.402823466e+38f;
+                zv[j] = val;
+                mx = fmaxf(mx, val);
+            }
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2));
+            scale[u] = (m[u] <= -3.0e38f) ? 0.0f : __expf(m[u] - mx);
+            m[u] = mx;
+            float den = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float x = (zv[j * 2] <= -3.0e38f) ? 0.0f : __expf(zv[j * 2] - mx);
+                float y = (zv[j * 2 + 1] <= -3.0e38f) ? 0.0f : __expf(zv[j * 2 + 1] - mx);
+                den += x + y;
+                hi[j * 2 + u] = mqa_pack_bf16(x, y);
+                lo[j * 2 + u] = mqa_pack_bf16(
+                    x - __bfloat162float(__float2bfloat16_rn(x)),
+                    y - __bfloat162float(__float2bfloat16_rn(y)));
+            }
+            den += __shfl_xor_sync(0xFFFFFFFFu, den, 1);
+            den += __shfl_xor_sync(0xFFFFFFFFu, den, 2);
+            s[u] = fmaf(s[u], scale[u], den);
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint32_t v0, v1;
+            const uint32_t addr = (uint32_t)__cvta_generic_to_shared(&sm_v[lane & 15][d_base + j * 8]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                         : "=r"(v0), "=r"(v1)
+                         : "r"(addr));
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[j][i] *= scale[i >> 1];
+            mqa_mma_bf16(acc[j], hi, v0, v1);
+            mqa_mma_bf16(acc[j], lo, v0, v1);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int th = q_base + r + (i >> 1) * 8;
+            const size_t d = (size_t)th * 256 + d_base + j * 8 + c * 2 + (i & 1);
+            const float y = (s[i >> 1] > 0.0f) ? (acc[j][i] / s[i >> 1]) : 0.0f;
+            o[d] = __float2bfloat16_rn(y);
+        }
+    }
+#else
+    (void)q; (void)k; (void)v; (void)idx; (void)top; (void)o; (void)pos; (void)H; (void)T;
+#endif
+}
 #endif  // !STRATA_USE_HIP
 
 // Portable Whole-Row Prefill MQA (WHOLE_ROW=true, zero split-KV merge launch) for HIP and sm < 80.
@@ -710,6 +904,29 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
 #endif
     k_mqa_prefill_whole_row_portable<<<T, 512, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
     return true;
+}
+
+// Q8_0 KV whole-row prefill: sm_80+ CUDA only (the q8 tile kernel has no portable/HIP form -> return false and the
+// caller falls back to nc_mqa_attention with the q8 KV type, i.e. the pre-existing behaviour).
+static bool launch_mqa_prefill_whole_row_q8_impl(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
+                                                 const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                                 int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
+    if (T <= 8 || n_heads != 16) return false;
+#if !defined(STRATA_USE_HIP)
+    if (sm_ver >= 80 && k_cache != nullptr && v_cache != nullptr) {
+        const uint8_t* k = static_cast<const uint8_t*>(k_cache);
+        const uint8_t* v = static_cast<const uint8_t*>(v_cache);
+        if (sparse_idx != nullptr) {
+            k_mqa_prefill_tc_w4_q8<true><<<T, 128, 0, st>>>(q, k, v, sparse_idx, topk, out, pos_start, n_heads, T);
+            return true;
+        }
+        k_mqa_prefill_tc_w4_q8<false><<<T, 128, 0, st>>>(q, k, v, nullptr, 0, out, pos_start, n_heads, T);
+        return true;
+    }
+#else
+    (void)sm_ver; (void)k_cache; (void)v_cache;
+#endif
+    return false;
 }
 
 }  // namespace dsapp
