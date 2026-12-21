@@ -4585,6 +4585,36 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
         sparse = d_idx_topk;
     }
+    // NCX_TOPK_STATS=1 debug probe: how recency-biased is the sparse top-k?
+    // Prints, for the last row of the chunk, the share of selected positions that
+    // fall inside the last 8k / 32k / 64k tokens plus the mean selected position.
+    // (default off; one small D2H copy every 64th DSA-layer call)
+    {
+        static const bool topk_stats = std::getenv("NCX_TOPK_STATS") && std::atoi(std::getenv("NCX_TOPK_STATS")) != 0;
+        static long long stats_calls = 0;
+        if (topk_stats && sparse && (stats_calls % 64) == 0) {
+            const int row = T - 1;   // decode: T=1 -> the single row
+            const int n = p0 + T;    // positions visible to that row
+            std::vector<int32_t> h((size_t)DSA_TOPK);
+            CK(cudaMemcpyAsync(h.data(), sparse + (size_t)row * DSA_TOPK, (size_t)DSA_TOPK * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            int w8 = 0, w32 = 0, w64 = 0, win = 0;
+            long long sumpos = 0;
+            for (int k = 0; k < DSA_TOPK; ++k) {
+                const int p = h[k];
+                if (p < 0 || p >= n) continue;  // padding / out-of-range slots
+                ++win;
+                sumpos += p;
+                if (p >= n - 8192) ++w8;
+                if (p >= n - 32768) ++w32;
+                if (p >= n - 65536) ++w64;
+            }
+            const double d = win ? (double)win : 1.0;
+            std::fprintf(stderr, "[topk-stat] pos=%d T=%d valid=%d last8k=%.1f%% last32k=%.1f%% last64k=%.1f%% meanpos=%.0f\n",
+                         n, T, win, 100.0 * w8 / d, 100.0 * w32 / d, 100.0 * w64 / d, win ? (double)sumpos / d : 0.0);
+        }
+        ++stats_calls;
+    }
     pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
