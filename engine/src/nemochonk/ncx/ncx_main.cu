@@ -4572,14 +4572,26 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             const bool did_fast_idx = det_topk && idx_fast &&
                 ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
                                                     d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+            if (did_fast_idx) pmark("dsa_scores");   // NCX_PROF: split dsa_idx into scores / topk
             if (!did_fast_idx) {
                 nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                     d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
                                     smv >= 80, det_topk);
+                pmark("dsa_fused");
             }
             if (det_topk) {
-                if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                // NCX_TOPK_MB=1: multi-block radix top-k for small T (decode / spec verify) — splits each
+                // row over 16 blocks; the single-block kernel is latency-bound at long ctx (5.9-7.5 ms/token
+                // @534k depth). Bitwise-identical selection; falls back for T>4 or short ctx.
+                static const bool topk_mb = std::getenv("NCX_TOPK_MB") && std::atoi(std::getenv("NCX_TOPK_MB")) != 0;
+                if (topk_fast) {
+                    const bool mb_ok = topk_mb && tc <= 4 && (p0 + t0) >= DSA_TOPK &&
+                        ncx::launch_topk_det_fast_mb(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                    if (!mb_ok) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                } else {
+                    ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                }
+                pmark("dsa_topk");
             }
         }
         if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
@@ -4614,6 +4626,53 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                          n, T, win, 100.0 * w8 / d, 100.0 * w32 / d, 100.0 * w64 / d, win ? (double)sumpos / d : 0.0);
         }
         ++stats_calls;
+    }
+    // NCX_TOPK_LOCALITY=1 probe: temporal reuse of the sparse top-k across decode steps —
+    // the property a QSA/flash-next style block page cache (CLOCK LRU over a few thousand
+    // cells) relies on. Per DSA layer (keyed by d.wq) keeps a ring of the last 32 decode
+    // rows' selected sets and prints: adjacent-step overlap, share of the current row that
+    // sits inside the union of the last 32 rows, and that union's distinct-cell count.
+    // Default off; one small D2H copy per decode row (T==1) beyond 8192 tokens.
+    {
+        static const bool loc = std::getenv("NCX_TOPK_LOCALITY") && std::atoi(std::getenv("NCX_TOPK_LOCALITY")) != 0;
+        if (loc && sparse && T == 1 && (p0 + 1) > 8192) {
+            struct LocState { std::vector<std::vector<int32_t>> ring; int n = 0; };
+            static std::map<const void*, LocState> states;
+            LocState& ls = states[(const void*)&d];   // Dsa object address = stable per-layer identity
+            const int RING = 32;
+            if (ls.ring.empty()) ls.ring.resize(RING);
+            std::vector<int32_t> hs((size_t)DSA_TOPK);
+            CK(cudaMemcpyAsync(hs.data(), sparse, (size_t)DSA_TOPK * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            std::sort(hs.begin(), hs.end());
+            int prev_ov = 0, u_in = 0, u_n = 0;
+            if (ls.n > 0) {
+                const auto& pv = ls.ring[(ls.n - 1) % RING];
+                for (int i = 0, j = 0; i < DSA_TOPK && j < (int)pv.size();) {
+                    if (hs[i] == pv[j]) { ++prev_ov; ++i; ++j; }
+                    else if (hs[i] < pv[j]) ++i; else ++j;
+                }
+                std::vector<int32_t> uni;
+                uni.reserve((size_t)RING * DSA_TOPK);
+                const int have = std::min(ls.n, RING);
+                for (int k = 0; k < have; ++k) {
+                    const auto& rr = ls.ring[(ls.n - 1 - k) % RING];
+                    uni.insert(uni.end(), rr.begin(), rr.end());
+                }
+                std::sort(uni.begin(), uni.end());
+                uni.erase(std::unique(uni.begin(), uni.end()), uni.end());
+                u_n = (int)uni.size();
+                for (int i = 0, j = 0; i < DSA_TOPK && j < u_n;) {
+                    if (hs[i] == uni[j]) { ++u_in; ++i; ++j; }
+                    else if (hs[i] < uni[j]) ++i; else ++j;
+                }
+            }
+            if (ls.n % 8 == 0)
+                std::fprintf(stderr, "[topk-loc] pos=%d prev_overlap=%.1f%% in_last32_union=%.1f%% union32=%d\n",
+                             p0 + 1, 100.0 * prev_ov / DSA_TOPK, 100.0 * u_in / DSA_TOPK, u_n);
+            ls.ring[ls.n % RING] = hs;
+            ++ls.n;
+        }
     }
     pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
