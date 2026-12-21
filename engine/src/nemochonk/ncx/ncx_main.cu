@@ -585,6 +585,16 @@ struct Engine {
                || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2;
     }
     int idx_tile() const {
+        // NCX_IDX_TILE=N: override the score-row tile (defaults: 8 @ >=512k ctx, 16 @ >=256k, else IDX_TILE).
+        // At 1M ctx the default tile (8) makes dyn_tile ~15 mid-prefill, which is BELOW the fast indexer
+        // kernel's T>=8 gate -> the second half of a 534k prefill fell back to the fused nc_dsa_indexer_topk
+        // path (dsa_fused 0.176 ms/token). A 32-row tile keeps fit >= 32 up to 1M ctx (needs 128 MB scores
+        // scratch instead of 32 MB).
+        static const int ov = []() {
+            const char* e = getenv("NCX_IDX_TILE");
+            return e ? atoi(e) : 0;
+        }();
+        if (ov > 0) return ov;
         if (max_ctx >= 524288) return 8;
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;
