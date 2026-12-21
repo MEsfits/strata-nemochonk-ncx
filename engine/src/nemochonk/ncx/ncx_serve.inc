@@ -785,6 +785,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
+        const bool serve_super_ok = !has_new_img_tokens && !mtp_live && !e.prof;
         // If the prompt ends with trailing [THINK] (34) / [/THINK] (35) tokens (e.g. reasoning_effort=none),
         // split right before them so we save a checkpoint at [/INST]: multi-turn follow-ups omit the empty
         // thinking block on historical turns and would otherwise miss the end-of-prompt checkpoint by 1-2 tokens.
@@ -796,17 +797,25 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, serve_super_ok);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode)
         while (o < n) {
-            int T = std::min(ppc, n - o);
-            if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
-            const int to4k = 4096 - (o % 4096);
-            if (to4k < T) T = to4k;
-            if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
-            e.forward(ids.data() + o, T);
-            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
-            o += T;
-            if (o == n) e.logits(T - 1, 1);
+            if (e.pp_on && e.pp_lm_on && serve_super_ok && e.peer) {
+                const int step_cap = std::max(e.pp_T, e.pp_super_T);
+                int step = std::min(step_cap, n - o);
+                if (pre_tail > o && o + step > pre_tail) step = pre_tail - o;
+                e.prefill_super(ids.data() + o, step, o + step == n);
+                o += step;
+            } else {
+                int T = std::min(ppc, n - o);
+                if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
+                const int to4k = 4096 - (o % 4096);
+                if (to4k < T) T = to4k;
+                if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+                e.forward(ids.data() + o, T);
+                if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+                o += T;
+                if (o == n) e.logits(T - 1, 1);
+            }
             if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
