@@ -686,16 +686,28 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
+        // If the prompt ends with trailing [THINK] (34) / [/THINK] (35) tokens (e.g. reasoning_effort=none),
+        // split right before them so we save a checkpoint at [/INST]: multi-turn follow-ups omit the empty
+        // thinking block on historical turns and would otherwise miss the end-of-prompt checkpoint by 1-2 tokens.
+        int pre_tail = -1;
+        if (prefix_cache && !has_new_img_tokens && n >= 18) {
+            int pt = n;
+            if (pt > 0 && ids[(size_t)(pt - 1)] == 35) --pt;
+            if (pt > 0 && ids[(size_t)(pt - 1)] == 34) --pt;
+            if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
+        }
+        const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
         const bool serve_super_ok = !has_new_img_tokens && !mtp_live && !e.prof;
         const int serve_super_cap = (serve_super_ok && e.peer && e.peer_pool && prefix_cache) ? 4096 : 0;
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax, serve_super_ok, serve_super_cap);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, serve_super_ok, serve_super_cap);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by pp_end)
         while (o < n) {
             const int to4k = 4096 - (o % 4096);
             int super_step = 0;
             if (e.pp_on && e.pp_lm_on && serve_super_ok && e.peer) {
                 const int step_cap = std::max(e.pp_T, e.pp_super_T);
                 super_step = std::min(step_cap, n - o);
-                if (prefix_cache && to4k < super_step) super_step = to4k;
+                if (pre_tail > o && o + super_step > pre_tail) super_step = pre_tail - o;
+                if (prefix_cache && to4k < super_step && o + super_step != pre_tail) super_step = to4k;
                 const int tail = super_step % e.pp_T;
                 if (super_step > e.pp_T && tail > 0 && tail <= 8) super_step -= tail;
             }
@@ -704,15 +716,15 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 o += super_step;
             } else {
                 int T = std::min(ppc, n - o);
+                if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
                 if (to4k < T) T = to4k;
-                if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+                if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
                 e.forward(ids.data() + o, T);
                 if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
                 o += T;
                 if (o == n) e.logits(T - 1, 1);
             }
-            if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
-            const double nw = now_s();
+            if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }            const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
                 std::fflush(stdout);
