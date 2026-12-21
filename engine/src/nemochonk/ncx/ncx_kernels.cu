@@ -2194,4 +2194,10 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
     const int tot = n0 + n1 + n2 + n3 + n4 + n5;
     k_pack_6_bf16<<<dim3((tot + 255) / 256, T), 256, 0, st>>>(a0, n0, a1, n1, a2, n2, a3, n3, a4, n4, a5, n5, dst, T);
 }
+bool launch_mqa_prefill_whole_row_q8(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
+                                     const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                     int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
+    return dsapp::launch_mqa_prefill_whole_row_q8_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, st);
+}
+
 }  // namespace ncx
