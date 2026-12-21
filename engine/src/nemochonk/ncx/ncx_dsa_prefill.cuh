@@ -484,12 +484,13 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast_mb(
     // ---- emit this slice (same chunked ordered logic as k_topk_det_fast) ----
     uint32_t cur_ties = s_ties, cur_out = s_out;
     const uint32_t lim = s_lim;
+    const bool aligned4 = (((uintptr_t)s_row & 15u) == 0u);   // row t>0 is 16B-aligned only if stride % 4 == 0!
     const int base_lo = s0 & ~3;                    // 4-aligned so the bulk float4 loads stay aligned
     for (int base = base_lo; base < s1; base += 1024) {
         if (cur_out >= lim) break;
         const int j0 = base + tid * 4;
         uint32_t gt_m = 0u, eq_m = 0u;
-        if (j0 >= s0 && j0 + 3 < s1) {
+        if (aligned4 && j0 >= s0 && j0 + 3 < s1) {
             const float4 v = __ldg(reinterpret_cast<const float4*>(s_row + j0));
             const uint32_t k0 = ord_u32(v.x), k1 = ord_u32(v.y), k2 = ord_u32(v.z), k3 = ord_u32(v.w);
             gt_m = (uint32_t)(k0 > thresh) | ((uint32_t)(k1 > thresh) << 1) | ((uint32_t)(k2 > thresh) << 2) | ((uint32_t)(k3 > thresh) << 3);
