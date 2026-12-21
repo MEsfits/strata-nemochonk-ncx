@@ -785,6 +785,17 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
+        // If the prompt ends with trailing [THINK] (34) / [/THINK] (35) tokens (e.g. reasoning_effort=none),
+        // split right before them so we save a checkpoint at [/INST]: multi-turn follow-ups omit the empty
+        // thinking block on historical turns and would otherwise miss the end-of-prompt checkpoint by 1-2 tokens.
+        int pre_tail = -1;
+        if (prefix_cache && !has_new_img_tokens && n >= 18) {
+            int pt = n;
+            if (pt > 0 && ids[(size_t)(pt - 1)] == 35) --pt;
+            if (pt > 0 && ids[(size_t)(pt - 1)] == 34) --pt;
+            if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
+        }
+        const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
         const bool serve_super_ok = !has_new_img_tokens && !mtp_live && !e.prof;
         // If the prompt ends with trailing [THINK] (34) / [/THINK] (35) tokens (e.g. reasoning_effort=none),
         // split right before them so we save a checkpoint at [/INST]: multi-turn follow-ups omit the empty
@@ -805,8 +816,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (e.pp_on && e.pp_lm_on && serve_super_ok && e.peer) {
                 const int step_cap = std::max(e.pp_T, e.pp_super_T);
                 super_step = std::min(step_cap, n - o);
-                if (prefix_cache && to4k < super_step) super_step = to4k;
                 if (pre_tail > o && o + super_step > pre_tail) super_step = pre_tail - o;
+                if (prefix_cache && to4k < super_step && o + super_step != pre_tail) super_step = to4k;
                 const int tail = super_step % e.pp_T;
                 if (super_step > e.pp_T && tail > 0 && tail <= 8) super_step -= tail;
             }
