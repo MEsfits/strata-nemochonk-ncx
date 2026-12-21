@@ -797,18 +797,25 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, serve_super_ok);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode)
+        const int pp_plan_n = (serve_super_ok && e.peer && e.peer_pool && prefix_cache) ? std::min(pp_main_end - o, 4096) : (pp_main_end - o);
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_plan_n, tmax, serve_super_ok);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode)
         while (o < n) {
+            const int to4k = 4096 - (o % 4096);
+            int super_step = 0;
             if (e.pp_on && e.pp_lm_on && serve_super_ok && e.peer) {
                 const int step_cap = std::max(e.pp_T, e.pp_super_T);
-                int step = std::min(step_cap, n - o);
-                if (pre_tail > o && o + step > pre_tail) step = pre_tail - o;
-                e.prefill_super(ids.data() + o, step, o + step == n);
-                o += step;
+                super_step = std::min(step_cap, n - o);
+                if (prefix_cache && to4k < super_step) super_step = to4k;
+                if (pre_tail > o && o + super_step > pre_tail) super_step = pre_tail - o;
+                const int tail = super_step % e.pp_T;
+                if (super_step > e.pp_T && tail > 0 && tail <= 8) super_step -= tail;
+            }
+            if (super_step > e.pp_T) {
+                e.prefill_super(ids.data() + o, super_step, o + super_step == n);
+                o += super_step;
             } else {
                 int T = std::min(ppc, n - o);
                 if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
-                const int to4k = 4096 - (o % 4096);
                 if (to4k < T) T = to4k;
                 if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
                 e.forward(ids.data() + o, T);
