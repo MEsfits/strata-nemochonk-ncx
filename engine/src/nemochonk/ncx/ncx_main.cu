@@ -1856,7 +1856,8 @@ void Engine::alloc_row_scratch(size_t T) {
     const bool compact_split = pp_aliasing && mqa_wr_env && (T > 8) && (ATT_HEADS == 16) &&
                                (kv_type == NcKvType::BF16 ||
                                 (kv_type == NcKvType::Q8_0 && nc_device_sm_version(0) >= 80));  // whole-row MQA kernels (bf16 + q8_0 sm_80+)
-    const size_t mqa_split_slots = compact_split ? size_t{256} : split_slots;  // keep 8x32 split scratch for prefill_super tail chunks (Tc <= 8)    const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
+    const size_t mqa_split_slots = compact_split ? size_t{256} : split_slots;  // keep 8x32 split scratch for prefill_super tail chunks (Tc <= 8)
+    const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
     const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
 #if !defined(STRATA_USE_HIP)
@@ -2765,7 +2766,8 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
     size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     // Peer transport and expert scratch hold at most tmax rows, even for larger super-batches.
     const int eff_pp_max = peer_pp_on ? tmax : pp_max;
-    int T = std::min(std::max(eff_pp_max, tmax), n_tokens);    // Align chunk size T to multiple of 64 when > tmax
+    int T = std::min(std::max(eff_pp_max, tmax), n_tokens);
+    // Align chunk size T to multiple of 64 when > tmax
     if (T > tmax && T < n_tokens) T = std::max(tmax, T & ~63);
     size_t row_need = 0;
     pp_saved.clear();
@@ -4204,7 +4206,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
                          T, p0, pp_on ? 1 : 0, need_split_slots, split_slots_cap, (void*)d_split_o, (void*)d_split_ml);
             std::exit(2);
-        }        nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+        }
+        nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                          kv_type, nc_device_sm_version(0) >= 80);
     }
     pmark("dsa_mqa");
