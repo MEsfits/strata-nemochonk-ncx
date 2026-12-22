@@ -3274,7 +3274,8 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
     size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     // Peer transport and expert scratch hold at most tmax rows, even for larger super-batches.
     const int eff_pp_max = peer_pp_on ? tmax : pp_max;
-    int T = std::min(std::max(eff_pp_max, tmax), n_tokens);    // Align chunk size T to multiple of 64 when > tmax
+    int T = std::min(std::max(eff_pp_max, tmax), n_tokens);
+    // Align chunk size T to multiple of 64 when > tmax
     if (T > tmax && T < n_tokens) T = std::max(tmax, T & ~63);
     size_t row_need = 0;
     pp_saved.clear();
