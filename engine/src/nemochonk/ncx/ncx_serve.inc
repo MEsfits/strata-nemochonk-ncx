@@ -797,17 +797,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
         const bool serve_super_ok = !has_new_img_tokens && !mtp_live && !e.prof;
-        // If the prompt ends with trailing [THINK] (34) / [/THINK] (35) tokens (e.g. reasoning_effort=none),
-        // split right before them so we save a checkpoint at [/INST]: multi-turn follow-ups omit the empty
-        // thinking block on historical turns and would otherwise miss the end-of-prompt checkpoint by 1-2 tokens.
-        int pre_tail = -1;
-        if (prefix_cache && !has_new_img_tokens && n >= 18) {
-            int pt = n;
-            if (pt > 0 && ids[(size_t)(pt - 1)] == 35) --pt;
-            if (pt > 0 && ids[(size_t)(pt - 1)] == 34) --pt;
-            if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
-        }
-        const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
         const int serve_super_cap = (serve_super_ok && e.peer && e.peer_pool && prefix_cache) ? 4096 : 0;
         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, serve_super_ok, serve_super_cap);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode)
         while (o < n) {
